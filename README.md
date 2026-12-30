@@ -83,7 +83,7 @@ The full release history lives in [CHANGELOG.md](CHANGELOG.md).
 
 ## Copyright
 
-Copyright (c) 2020-2026, Alex Holehouse  - [Holehouse lab](http://holehouse.wustl.edu/). `protfasta` is released under the MIT license. The codebase is well structured and relatively simple, lending it to feature addition. We welcome pull-requests assuming contributed code maintains an appropriate level of clarity and robustness. 
+Copyright (c) 2020-2026, Alex Holehouse  - [Holehouse lab](http://holehouse.wustl.edu/). `protfasta` is released under the MIT license. The codebase is well structured and relatively simple, making it easy to add features. We welcome pull requests, provided the contributed code maintains an appropriate level of clarity and robustness. 
 
 
 #### Acknowledgements

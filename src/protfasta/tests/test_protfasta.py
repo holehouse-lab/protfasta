@@ -57,6 +57,11 @@ Organized into test classes by functional area:
 - TestWriteFastaLineLengthBoundaries: clamping and wrapping at the edges
 - TestRemainingEdgeCases: assorted behaviours no other test pinned down
 - TestReadFastaStreamParity: read_fasta and read_fasta_stream agree
+- TestInputOutputFailures: files that fail after they were opened
+- TestAppendToUnreadableFile: appending to a write-only file
+- TestPrintableMessages: undecodable filenames in error messages
+- TestLineLengthNumberTypes: fractional linelength of any number type
+- TestCorrectionDictionaryCase: correction_dictionary is not case-sensitive
 """
 
 import protfasta
@@ -65,10 +70,14 @@ from protfasta import _configs
 from protfasta import utilities as _utilities
 from protfasta import io as _io
 import pytest
+import errno
 import gzip
+import io
 import sys
 import os
 import warnings
+from decimal import Decimal
+from fractions import Fraction
 
 from pathlib import Path
 
@@ -3643,3 +3652,238 @@ class TestRemainingEdgeCases:
         from protfasta import protfasta as _workflow
         with pytest.raises(ProtfastaException, match='invalid_sequence_action'):
             _workflow._deal_with_invalid_sequences([['a', 'ACD']], 'no-such-action')
+
+
+# ---------------------------------------------------------------------------
+# TestInputOutputFailures
+# ---------------------------------------------------------------------------
+class FullDisk(io.RawIOBase):
+    """A file on a disk with no space left: it opens, but nothing can be written."""
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        raise OSError(errno.ENOSPC, 'No space left on device')
+
+
+class StallingFile(io.StringIO):
+    """A file that gives up its first line and then stops responding."""
+
+    def __next__(self):
+        if self.tell() > 0:
+            raise OSError(errno.ETIMEDOUT, 'Operation timed out')
+        return super().__next__()
+
+
+class TestInputOutputFailures:
+    """A file that fails *after* it was opened is a ProtfastaException too.
+
+    Only failures to open a file used to be converted, so a full disk or a
+    network file that stopped responding raised a raw OSError.
+    """
+
+    # one record small enough to sit in the write buffer until the file is
+    # closed, and one big enough to be written out part-way through
+    SMALL = {'a': 'ACD'}
+    LARGE = {'a': 'ACDEFGHIKL' * 300_000}
+
+    @pytest.fixture
+    def full_disk(self, monkeypatch):
+        def open_on_full_disk(filename, append=False):
+            return io.TextIOWrapper(io.BufferedWriter(FullDisk()), encoding='utf-8')
+
+        monkeypatch.setattr(_io, '_open_output', open_on_full_disk)
+
+    @pytest.fixture
+    def stalling_input(self, monkeypatch):
+        monkeypatch.setattr(_io, '_open_fasta', lambda filename: StallingFile('>a\nACD\n>b\nEFG\n'))
+
+    @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
+    @pytest.mark.parametrize('records', [SMALL, LARGE])
+    def test_full_disk(self, tmp_path, full_disk, records):
+        source = tmp_path / 'in.fasta'
+        source.write_text('>a\n%s\n' % records['a'])
+
+        with pytest.raises(ProtfastaException, match='Unable to finish writing file: out.fasta\n.*No space left'):
+            protfasta.write_fasta(records, 'out.fasta')
+        with pytest.raises(ProtfastaException, match='Unable to finish writing file: out.fasta\n.*No space left'):
+            protfasta.read_fasta(source, output_filename='out.fasta')
+        with pytest.raises(ProtfastaException, match=r'Unable to finish streaming file: .*\(writing to out.fasta\)\n.*No space left'):
+            list(protfasta.read_fasta_stream(source, output_filename='out.fasta'))
+
+    def test_read_that_fails_part_way(self, stalling_input):
+        with pytest.raises(ProtfastaException, match='Unable to finish reading file: .*\n.*timed out'):
+            protfasta.read_fasta(SIMPLE_FILE)
+        with pytest.raises(ProtfastaException, match='Unable to finish streaming file: .*\n.*timed out'):
+            list(protfasta.read_fasta_stream(SIMPLE_FILE))
+
+    @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
+    def test_stream_closes_its_input_when_closing_the_output_fails(self, full_disk, monkeypatch):
+        source = io.StringIO('>a\nACD\n')
+        monkeypatch.setattr(_io, '_open_fasta', lambda filename: source)
+        with pytest.raises(ProtfastaException, match='No space left'):
+            list(protfasta.read_fasta_stream(SIMPLE_FILE, output_filename='out.fasta'))
+        assert source.closed
+
+    def test_abandoned_stream_closes_both_files(self, tmp_path, monkeypatch):
+        outfile = tmp_path / 'out.fasta'
+        opened = []
+
+        def remember(open_function):
+            def open_and_remember(filename):
+                opened.append(open_function(filename))
+                return opened[-1]
+            return open_and_remember
+
+        monkeypatch.setattr(_io, '_open_fasta', remember(_io._open_fasta))
+        monkeypatch.setattr(_io, '_open_output', remember(_io._open_output))
+        stream = protfasta.read_fasta_stream(SIMPLE_FILE, output_filename=outfile)
+        header, sequence = next(stream)
+        stream.close()
+        assert [handle.closed for handle in opened] == [True, True]
+        assert protfasta.read_fasta(outfile) == {header: sequence}
+
+
+# ---------------------------------------------------------------------------
+# TestAppendToUnreadableFile
+# ---------------------------------------------------------------------------
+class TestAppendToUnreadableFile:
+    """Appending to a file we may write to but not read.
+
+    Its last byte cannot be checked, and assuming it was a line break glued
+    the new header onto the last sequence, merging the two records.
+    """
+
+    @pytest.fixture
+    def write_only_file(self, tmp_path):
+        f = tmp_path / 'write_only.fasta'
+        f.write_bytes(b'>a\nACD')
+        f.chmod(0o200)
+        if os.access(f, os.R_OK):
+            pytest.skip('this user can read any file, whatever its permissions')
+        yield f
+        f.chmod(0o600)
+
+    def test_records_are_not_merged(self, write_only_file):
+        protfasta.write_fasta({'b': 'EFG'}, write_only_file, append_to_fasta=True)
+        write_only_file.chmod(0o600)
+        assert protfasta.read_fasta(write_only_file) == {'a': 'ACD', 'b': 'EFG'}
+
+
+# ---------------------------------------------------------------------------
+# TestPrintableMessages
+# ---------------------------------------------------------------------------
+class TestPrintableMessages:
+    """Every message can be printed, whatever the filename or header holds.
+
+    A stray non-UTF-8 byte in a filename or in a file's contents is carried
+    as a lone surrogate, and printing one raises a UnicodeEncodeError.
+    """
+
+    UNDECODABLE_NAME = 'caf\udce9.fasta'
+
+    def test_missing_file(self):
+        for read in (protfasta.read_fasta, protfasta.read_fasta_stream):
+            with pytest.raises(ProtfastaException, match='Unable to find file') as excinfo:
+                read(self.UNDECODABLE_NAME)
+            assert 'caf\\udce9.fasta' in str(excinfo.value)
+            str(excinfo.value).encode('utf-8')
+
+    def test_unwritable_file(self, tmp_path):
+        with pytest.raises(ProtfastaException, match='Unable to open file for writing') as excinfo:
+            protfasta.write_fasta({'a': 'ACD'}, tmp_path / 'missing' / self.UNDECODABLE_NAME)
+        str(excinfo.value).encode('utf-8')
+
+    def test_header_parser_error_that_quotes_the_header(self, tmp_path):
+        def refuse(header):
+            raise ValueError('cannot parse ' + header)
+
+        f = tmp_path / 'latin1.fasta'
+        f.write_bytes(b'>caf\xe9\nACD\n')
+        with pytest.raises(ProtfastaException, match='cannot parse caf') as excinfo:
+            protfasta.read_fasta(f, header_parser=refuse, check_header_parser=False)
+        str(excinfo.value).encode('utf-8')
+
+
+# ---------------------------------------------------------------------------
+# TestLineLengthNumberTypes
+# ---------------------------------------------------------------------------
+class TestLineLengthNumberTypes:
+    """A fractional linelength is refused whatever type of number it is.
+
+    Only a Python float used to be checked, so Decimal('7.9') (or a
+    numpy.float32) was quietly rounded down to 7.
+    """
+
+    @pytest.mark.parametrize('fractional', [7.9, Decimal('7.9'), Fraction(79, 10), Decimal('Infinity')])
+    def test_fractional_number_refused(self, tmp_path, fractional):
+        outfile = tmp_path / 'out.fasta'
+        with pytest.raises(ProtfastaException, match="keyword 'linelength'"):
+            protfasta.write_fasta({'a': 'ACD'}, outfile, linelength=fractional)
+        assert not outfile.exists()
+
+    @pytest.mark.parametrize('whole', [7, 7.0, '7', ' 7 ', Decimal('7'), Fraction(14, 2)])
+    def test_whole_number_accepted(self, tmp_path, whole):
+        outfile = tmp_path / 'out.fasta'
+        protfasta.write_fasta({'a': 'ACDEFGHIK'}, outfile, linelength=whole)
+        assert outfile.read_text() == '>a\nACDEFGH\nIK\n\n'
+
+
+# ---------------------------------------------------------------------------
+# TestCorrectionDictionaryCase
+# ---------------------------------------------------------------------------
+class TestCorrectionDictionaryCase:
+    """correction_dictionary is upper-cased, because every sequence is.
+
+    A lower-case key used to match nothing, and a lower-case value put an
+    invalid residue into the sequence.
+    """
+
+    @pytest.fixture
+    def mixed_case_file(self, tmp_path):
+        f = tmp_path / 'mixed_case.fasta'
+        f.write_text('>upper\nACXXB\n>lower\nacxxb\n')
+        return f
+
+    @staticmethod
+    def _read_both_ways(filename, dictionary, action):
+        """Read with both readers, check that they agree, and return the records."""
+        options = {'invalid_sequence_action': action, 'correction_dictionary': dictionary, 'return_list': True}
+        records = protfasta.read_fasta(filename, **options)
+        assert list(protfasta.read_fasta_stream(filename, **options)) == records
+        return records
+
+    @pytest.mark.parametrize('action', ['convert', 'convert-ignore', 'convert-remove'])
+    @pytest.mark.parametrize('dictionary', [
+        {'X': 'G', 'B': 'N'},
+        {'x': 'G', 'b': 'N'},
+        {'X': 'g', 'B': 'n'},
+        {'x': 'g', 'b': 'n'},
+        {'X': 'G', 'x': 'g', 'B': 'N', 'b': 'N'},
+    ])
+    def test_case_makes_no_difference(self, mixed_case_file, dictionary, action):
+        assert self._read_both_ways(mixed_case_file, dictionary, action) == [['upper', 'ACGGN'], ['lower', 'ACGGN']]
+
+    def test_multi_character_key(self, mixed_case_file):
+        records = self._read_both_ways(mixed_case_file, {'xX': 'g', 'b': ''}, 'convert')
+        assert records == [['upper', 'ACG'], ['lower', 'ACG']]
+
+    def test_contradictory_replacements_refused(self, mixed_case_file):
+        options = {'invalid_sequence_action': 'convert', 'correction_dictionary': {'B': 'N', 'b': 'D'}}
+        with pytest.raises(ProtfastaException, match="two different replacements for 'B'"):
+            protfasta.read_fasta(mixed_case_file, **options)
+        # an argument problem, so the stream reports it before iteration starts
+        with pytest.raises(ProtfastaException, match="two different replacements for 'B'"):
+            protfasta.read_fasta_stream(mixed_case_file, **options)
+
+    def test_non_ascii_characters_are_left_alone(self, tmp_path):
+        # str.upper() would turn the key into 'SS', which is valid sequence
+        f = tmp_path / 'eszett.fasta'
+        f.write_text('>a\nSS\u00dfC\n', encoding='utf-8')
+        assert self._read_both_ways(f, {'\u00df': 'a'}, 'convert') == [['a', 'SSAC']]
+
+    def test_callers_dictionary_is_not_modified(self, mixed_case_file):
+        dictionary = {'x': 'g', 'b': 'n'}
+        self._read_both_ways(mixed_case_file, dictionary, 'convert')
+        assert dictionary == {'x': 'g', 'b': 'n'}

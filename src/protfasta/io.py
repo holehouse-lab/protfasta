@@ -19,6 +19,7 @@ Be kind to each other.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import itertools
 import os
@@ -71,6 +72,16 @@ _ASCII_UPPERCASE = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
 # Type alias for anything we accept as a path.
 PathLike = Union[str, 'os.PathLike[str]']
 
+# Type alias for the sequence data write_fasta accepts. The list forms are
+# spelled out one by one because list is invariant: a list[tuple[str, str]] is
+# not a list[Union[tuple[str, str], list[str]]] as far as a type checker goes.
+FastaData = Union[
+    dict[str, str],
+    list[list[str]],
+    list[tuple[str, str]],
+    list[Union[tuple[str, str], list[str]]],
+]
+
 
 ####################################################################################################
 #
@@ -96,6 +107,39 @@ def check_filename(filename: object) -> None:
     """
     if not isinstance(filename, (str, os.PathLike)):
         raise ProtfastaException("keyword 'filename' must be a string or path-like object (got %s)" % (type(filename).__name__))
+
+
+####################################################################################################
+#
+#
+@contextlib.contextmanager
+def _convert_os_errors(message: str) -> Iterator[None]:
+    """Re-raise any ``OSError`` from the enclosed block as a protfasta error.
+
+    :func:`_open_fasta` and :func:`_open_output` deal with files that
+    cannot be opened.  This covers what can go wrong afterwards: a disk
+    that fills up part-way through a write, or a network or cloud-synced
+    file that stops responding part-way through a read.
+
+    Output is buffered, so a full disk often only comes to light when the
+    file is closed.  The ``with`` that closes the file therefore has to sit
+    *inside* this one.
+
+    Parameters
+    ----------
+    message : str
+        What was being attempted, used as the first line of the error.
+
+    Raises
+    ------
+    ProtfastaException
+        If the enclosed block raises an ``OSError``.  Anything else
+        passes through untouched.
+    """
+    try:
+        yield
+    except OSError as e:
+        raise ProtfastaException('%s\nException: %s' % (message, e)) from e
 
 
 ####################################################################################################
@@ -128,10 +172,10 @@ def _open_fasta(filename: PathLike) -> IO[str]:
     try:
         return open(filename, 'r', encoding=_READ_ENCODING, errors=_ENCODING_ERRORS)
     except FileNotFoundError:
-        raise ProtfastaException('Unable to find file: %s' % (filename))
+        raise ProtfastaException('Unable to find file: %s' % (_utilities._printable(str(filename))))
     except (OSError, ValueError) as e:
         # ValueError is what open() raises for a path with a NUL byte in it
-        raise ProtfastaException('Unable to read file: %s\nException: %s' % (filename, e))
+        raise ProtfastaException('Unable to read file: %s\nException: %s' % (_utilities._printable(str(filename)), e))
 
 
 ####################################################################################################
@@ -168,7 +212,7 @@ def _open_output(filename: PathLike, append: bool = False) -> IO[str]:
         fh = open(filename, 'a' if append else 'w', buffering=_WRITE_BUFFER, encoding=_WRITE_ENCODING, errors=_ENCODING_ERRORS)
     except (OSError, ValueError) as e:
         # ValueError is what open() raises for a path with a NUL byte in it
-        raise ProtfastaException('Unable to open file for writing: %s\nException: %s' % (filename, e))
+        raise ProtfastaException('Unable to open file for writing: %s\nException: %s' % (_utilities._printable(str(filename)), e))
 
     if needs_line_break:
         fh.write('\n')
@@ -179,11 +223,14 @@ def _open_output(filename: PathLike, append: bool = False) -> IO[str]:
 #
 #
 def _ends_without_line_break(filename: PathLike) -> bool:
-    """Return ``True`` if *filename* is a non-empty file whose last byte is not a line break.
+    """Return ``True`` unless *filename* is known to be safe to append a header to.
 
-    Only regular files are examined (reading a named pipe, say, would block),
-    and any error while looking is treated as "no", leaving the subsequent
-    open to report anything that is really wrong.
+    That is, ``True`` for a non-empty file whose last byte is not a line
+    break.  Only regular files are examined (reading a named pipe, say, would
+    block).  A file that exists but cannot be read (one we only have
+    permission to write to) also gives ``True``: an unnecessary line break is
+    only a blank line, which the parser skips, whereas a missing one merges
+    two records.
 
     Parameters
     ----------
@@ -204,7 +251,7 @@ def _ends_without_line_break(filename: PathLike) -> bool:
             fh.seek(-1, os.SEEK_END)
             return fh.read(1) not in (b'\n', b'\r')
     except OSError:
-        return False
+        return True
 
 
 ####################################################################################################
@@ -447,6 +494,48 @@ def _upper_case_sequence(seq: str) -> str:
 ####################################################################################################
 #
 #
+def _upper_case_correction_dictionary(correction_dictionary: Optional[dict[str, str]]) -> Optional[dict[str, str]]:
+    """Upper-case the keys and values of a correction dictionary.
+
+    Sequences are upper-cased as they are read, so a lower-case key could
+    never match anything and a lower-case replacement would put an invalid
+    residue into the sequence.  Both are upper-cased in the same way as the
+    sequences themselves (see :func:`_upper_case_sequence`).
+
+    Parameters
+    ----------
+    correction_dictionary : dict[str, str] or None
+        The user-supplied mapping, already checked by :func:`check_inputs`.
+        It is not modified.
+
+    Returns
+    -------
+    dict[str, str] or None
+        A new upper-case dictionary, or ``None`` if there was none.
+
+    Raises
+    ------
+    ProtfastaException
+        If two keys that differ only in case have different replacements
+        (``{'B': 'N', 'b': 'D'}``), since only one of them could be used.
+    """
+    if correction_dictionary is None:
+        return None
+
+    upper_cased: dict[str, str] = {}
+    for key, value in correction_dictionary.items():
+        upper_key = _upper_case_sequence(key)
+        upper_value = _upper_case_sequence(value)
+        if upper_key in upper_cased and upper_cased[upper_key] != upper_value:
+            raise ProtfastaException("keyword 'correction_dictionary' has two different replacements for %r (%r and %r): keys are not case-sensitive" % (upper_key, upper_cased[upper_key], upper_value))
+        upper_cased[upper_key] = upper_value
+
+    return upper_cased
+
+
+####################################################################################################
+#
+#
 def _skip_leading_content(
     content: Iterable[str],
     leading_content_action: str = 'fail',
@@ -604,7 +693,7 @@ def _iter_fasta_lines(
                 try:
                     h = header_parser(raw)
                 except Exception as e:
-                    raise ProtfastaException('header_parser raised an exception on header [%s]\nException: %s' % (_utilities._printable(raw), e))
+                    raise ProtfastaException('header_parser raised an exception on header [%s]\nException: %s' % (_utilities._printable(raw), _utilities._printable(str(e))))
 
                 # A non-string return value (None from a failed regular
                 # expression match is the classic case) must not be allowed
@@ -839,19 +928,20 @@ def internal_parse_fasta_file(
     Raises
     ------
     ProtfastaException
-        If the file cannot be opened, a duplicate header is detected
-        (when *expect_unique_header* is ``True``), a header has no
-        sequence (when *empty_sequence_action* is ``'fail'``), or there
-        is content before the first header (when
+        If the file cannot be opened or read to the end, a duplicate
+        header is detected (when *expect_unique_header* is ``True``), a
+        header has no sequence (when *empty_sequence_action* is
+        ``'fail'``), or there is content before the first header (when
         *leading_content_action* is ``'fail'``).
     """
 
     fh = _open_fasta(filename)
+    printable_filename = _utilities._printable(str(filename))
 
     if verbose:
-        print('[INFO]: Read in file %s (streaming)' % (filename))
+        print('[INFO]: Read in file %s (streaming)' % (printable_filename))
 
-    with fh:
+    with _convert_os_errors('Unable to finish reading file: %s' % (printable_filename)), fh:
         return _parse_fasta_all(fh,
                                 expect_unique_header=expect_unique_header,
                                 header_parser=header_parser,
@@ -1002,6 +1092,9 @@ def _check_record_is_writable(header: object, seq: object, linelength: int = 60)
     would be read back as a record boundary), both must be encodable,
     and no line of the wrapped sequence may start with ``">"`` or end in
     whitespace (see :func:`_check_wrapped_lines_survive`).
+
+    One change is let through: whitespace at the end of a *header* is
+    written, but the parser strips it when the file is read back.
 
     A clean record costs a handful of C-level operations: ``isspace()``
     stops at the first non-whitespace character, ``isascii()`` is a flag
@@ -1203,7 +1296,8 @@ def _stream_fasta(
         ``leading_content_action='fail'``),
         a header with no sequence (for ``empty_sequence_action='fail'``),
         a duplicate header/record/sequence (for the relevant ``'fail'``
-        actions) or an invalid residue (for ``'fail'``/``'convert'``).
+        actions), an invalid residue (for ``'fail'``/``'convert'``), or
+        either file failing part-way through.
         Because parsing is lazy, these are raised mid-iteration, at the
         offending record.
     """
@@ -1242,22 +1336,30 @@ def _stream_fasta(
     n_invalid_removed = 0
     n_converted = 0
 
-    # Open the input first so a missing input file never creates an empty
-    # output file.
-    in_fh = _open_fasta(filename)
-    out_fh: Optional[IO[str]] = None
+    printable_filename = printable(str(filename))
+    io_error_message = 'Unable to finish streaming file: %s' % (printable_filename)
+    if output_filename is not None:
+        io_error_message += ' (writing to %s)' % (printable(str(output_filename)))
 
-    try:
+    # The ExitStack closes both files however the generator ends, and still
+    # closes the input if closing the output is what fails.
+    with _convert_os_errors(io_error_message), contextlib.ExitStack() as open_files:
+
+        # Open the input first so a missing input file never creates an empty
+        # output file.
+        in_fh = open_files.enter_context(_open_fasta(filename))
+        out_fh: Optional[IO[str]] = None
+
         # 0. anything before the first header (raises under 'fail'). Done
         # before the output is opened, so an input that turns out not to be
         # a FASTA file never creates or truncates the output file.
         lines, n_leading_lines_removed = _skip_leading_content(in_fh, leading_content_action)
 
         if output_filename is not None:
-            out_fh = _open_output(output_filename)
+            out_fh = open_files.enter_context(_open_output(output_filename))
 
         if verbose:
-            print('[INFO]: Streaming file %s' % (filename))
+            print('[INFO]: Streaming file %s' % (printable_filename))
 
         for header, seq in _iter_fasta_lines(lines, header_parser):
             n_read += 1
@@ -1367,9 +1469,4 @@ def _stream_fasta(
                 print('[INFO]: Converted invalid residues in %i sequences' % (n_converted))
             if invalid_sequence_action in ('remove', 'convert-remove'):
                 print('[INFO]: Removed %i of %i due to sequences with invalid characters' % (n_invalid_removed, n_read))
-            print('[INFO]: Streamed %i of %i records from %s' % (n_yielded, n_read, filename))
-
-    finally:
-        if out_fh is not None:
-            out_fh.close()
-        in_fh.close()
+            print('[INFO]: Streamed %i of %i records from %s' % (n_yielded, n_read, printable_filename))

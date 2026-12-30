@@ -19,6 +19,7 @@ import argparse
 from argparse import RawTextHelpFormatter
 from protfasta import __version__ as VERSION_MAJ
 from protfasta.protfasta_exceptions import ProtfastaException
+from protfasta.utilities import _printable
 
 
 # Where the sanitized sequences go when no -o is given.
@@ -48,7 +49,7 @@ def stdout(msg: str, silent: bool) -> None:
         If ``True``, suppress output.
     """
     if not silent:
-        print(msg)
+        print(_printable(msg))
         
 
 ####################################################################################################
@@ -62,7 +63,7 @@ def exit_error(msg: str) -> NoReturn:
     msg : str
         Error description shown to the user.
     """
-    print('[FATAL ERROR]: %s' % (msg))
+    print('[FATAL ERROR]: %s' % (_printable(msg)))
     sys.exit(1)
 
 ####################################################################################################

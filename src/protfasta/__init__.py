@@ -152,6 +152,11 @@ def read_fasta(
         * ``'fail'``    -- raise an exception.
         * ``'remove'``  -- keep only the first occurrence.
 
+        Duplicate records share a header, so with
+        *expect_unique_header* = ``True`` the first one is reported as a
+        duplicate header before this step is reached.  To have
+        ``'remove'`` remove anything, set it to ``False``.
+
     duplicate_sequence_action : str, optional
         How to handle entries that share the same sequence regardless of
         header.  Default ``'ignore'``.
@@ -200,7 +205,10 @@ def read_fasta(
 
         A custom dictionary **replaces** the built-in table entirely
         (an empty dictionary is treated the same as ``None``).  Keys
-        must be non-empty strings and values must be strings.  Every
+        must be non-empty strings and values must be strings.  Both are
+        upper-cased, just as sequences are when they are read, so
+        ``{'x': 'g'}`` and ``{'X': 'G'}`` mean the same thing; two keys
+        that differ only in case cannot have different replacements.  Every
         replacement is made in a single pass, so the output of one is
         never converted by another and dictionary order does not
         matter; where two keys match at the same position the longer
@@ -267,6 +275,7 @@ def read_fasta(
                      correction_dictionary,
                      empty_sequence_action,
                      leading_content_action)
+    correction_dictionary = _io._upper_case_correction_dictionary(correction_dictionary)
 
 
     # the actual file i/o happens here
@@ -566,6 +575,7 @@ def read_fasta_stream(
                      correction_dictionary,
                      empty_sequence_action,
                      leading_content_action)
+    correction_dictionary = _io._upper_case_correction_dictionary(correction_dictionary)
 
     # (the one keyword read_fasta does not share, so check_inputs does not
     # cover it; without this, silence_warnings='no' would silence the warning)
@@ -577,7 +587,7 @@ def read_fasta_stream(
     # wrong at open time (a directory, permissions) is still caught, but
     # lazily, by _open_fasta.
     if not os.path.exists(filename):
-        raise ProtfastaException('Unable to find file: %s' % (filename))
+        raise ProtfastaException('Unable to find file: %s' % (_utilities._printable(str(filename))))
 
     # Streaming-specific guard: opening the output truncates it, so if it is
     # the input the input is wiped before a single record has been read.
@@ -633,7 +643,7 @@ def read_fasta_stream(
 # ------------------------------------------------------------------
 #
 def write_fasta(
-    fasta_data: Union[dict[str, str], list[list[str]]],
+    fasta_data: _io.FastaData,
     filename: _io.PathLike,
     linelength: Union[int, bool, None] = 60,
     append_to_fasta: bool = False,
@@ -659,7 +669,7 @@ def write_fasta(
 
     Parameters
     ----------
-    fasta_data : dict[str, str] or list[list[str]]
+    fasta_data : dict[str, str], list[list[str]] or list[tuple[str, str]]
         Sequence data.  If a dictionary, keys are headers and values are
         amino-acid sequences.  If a list, each element must be a
         two-element list (or tuple) ``[header, sequence]``.
@@ -697,7 +707,8 @@ def write_fasta(
         a wrapped sequence would start with ``>`` or end in whitespace,
         if *linelength* is not an integer (or ``0``/``None``/``False``),
         if *append_to_fasta* is not a boolean, or if *filename* is not
-        a path or cannot be opened for writing.
+        a path, cannot be opened for writing or cannot be written in full
+        (a full disk, say, which leaves an incomplete file behind).
     """
 
     # a path, not (say) an integer, which open() would take to be a file
@@ -734,19 +745,22 @@ def write_fasta(
         linelength = False
 
     else:
-        # True is not a line length, and a float with a fractional part (or
-        # an infinite one) has no integer equivalent - refuse them rather
-        # than quietly writing 5 residues per line, or rounding down
-        if linelength is True or (isinstance(linelength, float) and not linelength.is_integer()):
-            raise ProtfastaException("keyword 'linelength' must be an integer, or one of 0/None/False (got %s)" % (repr(linelength)))
-
-        # cast linelength to an integer here as a soft type checking, and
-        # if it's shorter than 5 then reset to 5
+        # cast linelength to an integer here as a soft type checking. If the
+        # cast changes the value it had a fractional part, so refuse it rather
+        # than round it down. (A string never equals a number, but int() only
+        # accepts one that is already whole.)
+        requested_linelength = linelength
         try:
-            linelength = int(linelength)
-        except (TypeError, ValueError):
-            raise ProtfastaException("keyword 'linelength' must be an integer, or one of 0/None/False (got %s)" % (repr(linelength)))
+            linelength = int(requested_linelength)
+            is_whole_number = isinstance(requested_linelength, str) or linelength == requested_linelength
+        except (TypeError, ValueError, OverflowError):
+            is_whole_number = False
 
+        # (True is not a line length, although int() takes it to be 1)
+        if requested_linelength is True or not is_whole_number:
+            raise ProtfastaException("keyword 'linelength' must be an integer, or one of 0/None/False (got %s)" % (repr(requested_linelength)))
+
+        # if it's shorter than 5 then reset to 5
         if linelength < 1:
             linelength = False
         elif linelength < 5:
@@ -762,7 +776,8 @@ def write_fasta(
 
     # If append_to_fasta is False the file is truncated/created; otherwise
     # new entries are added to the end of an existing file.
-    with _io._open_output(filename, append=append_to_fasta) as fh:
+    io_error_message = 'Unable to finish writing file: %s' % (_utilities._printable(str(filename)))
+    with _io._convert_os_errors(io_error_message), _io._open_output(filename, append=append_to_fasta) as fh:
         write = fh.write
         for header, seq in records:
             # Each record is assembled into a single string (header line,

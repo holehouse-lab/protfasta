@@ -23,7 +23,9 @@ What ``read_fasta`` can do
        non-standard amino-acid characters
        (``B``, ``U``, ``X``, ``Z``, ``*``, ``-``, ``' '``, ...).
     *  Ignore, remove, or fail on duplicate FASTA records
-       (same header **and** same sequence).
+       (same header **and** same sequence). Ignoring or removing them
+       needs ``expect_unique_header=False``, otherwise the repeated
+       header is an error first.
     *  Ignore, remove, or fail on duplicate sequences (same sequence,
        different headers).
     *  Preserve alignment gap characters (``-``) when
@@ -80,8 +82,8 @@ read.
 
 Both ``filename`` and ``output_filename`` accept either a string or a
 :class:`pathlib.Path`. Anything that goes wrong - a bad keyword, a
-missing or unreadable file, an output file that cannot be created, an
-invalid residue under ``invalid_sequence_action='fail'``, a header with
+missing or unreadable file, an output file that cannot be created (or
+finished, if the disk fills up), an invalid residue under ``invalid_sequence_action='fail'``, a header with
 no sequence under ``empty_sequence_action='fail'``, content before the
 first header under ``leading_content_action='fail'``, a
 ``header_parser`` that raises on (or returns something other than a
@@ -190,7 +192,7 @@ its values strings, and multi-character keys are allowed):
     *  ``' '`` -> ``''`` (spaces removed; other whitespace, such as a
        tab, is not in the table)
 
-Two things to know about a custom ``correction_dictionary``:
+Three things to know about a custom ``correction_dictionary``:
 
     *  All the replacements happen in a single pass, so the output of
        one is never picked up by another: ``{'B': 'X', 'X': 'G'}`` turns
@@ -199,6 +201,11 @@ Two things to know about a custom ``correction_dictionary``:
        ``XX``), the longer one wins. Before version 0.1.27 a dictionary
        with a multi-character key was applied one key after another
        instead, so its replacements could chain.
+    *  Case doesn't matter. Sequences are upper-cased when they're read,
+       so the dictionary is too (keys and values): ``{'x': 'g'}`` does
+       the same as ``{'X': 'G'}``. If two keys only differ in case but
+       have different replacements (``{'B': 'N', 'b': 'D'}``), that's an
+       error.
     *  With ``alignment=True`` it can't contain a key with ``-`` in it.
        Preserving gaps and converting them are contradictory, so that
        combination raises rather than picking one.

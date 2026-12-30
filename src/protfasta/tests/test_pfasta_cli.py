@@ -9,6 +9,7 @@ Covers:
 
 from __future__ import annotations
 
+import errno
 import gzip
 import os
 import subprocess
@@ -1031,3 +1032,30 @@ class TestCLISubsampleMessages:
         assert "Cannot subsample" in out
         assert "Subsampling" not in out
         assert sorted(written) == sorted(_read_unchecked(SIMPLE_FILE))
+
+
+class TestCLIFileProblemsAreFatalErrors:
+    """A problem with a file is one [FATAL ERROR], never a traceback."""
+
+    def test_disk_that_fills_up(self, tmp_path, monkeypatch, capsys):
+        def fail_to_write(header, seq, linelength):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(protfasta.io, "_format_record", fail_to_write)
+        with pytest.raises(SystemExit) as excinfo:
+            _run_main(SIMPLE_FILE, "-o", str(tmp_path / "out.fasta"), "--silent", monkeypatch=monkeypatch)
+        assert excinfo.value.code == 1
+        out = capsys.readouterr().out
+        assert out.startswith("[FATAL ERROR]: Unable to finish writing file")
+        assert "No space left on device" in out
+
+    def test_filename_that_cannot_be_printed_as_it_is(self):
+        # a real process, because it is a real terminal encoding that fails
+        result = subprocess.run(
+            [sys.executable, "-m", "protfasta.scripts.pfasta", "caf\udce9.fasta"],
+            capture_output=True,
+            env=dict(os.environ, PYTHONIOENCODING="utf-8:strict"),
+        )
+        assert result.returncode == 1
+        assert result.stderr == b""
+        assert b"[FATAL ERROR]: File caf\\udce9.fasta does not exist" in result.stdout

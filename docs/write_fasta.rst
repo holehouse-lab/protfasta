@@ -97,10 +97,16 @@ lower-level error escape, so a single ``except`` clause is enough:
     *  ``filename`` isn't a string or path (an integer would be taken
        for a file descriptor), or cannot be opened for writing (for
        example, its directory does not exist).
+    *  The write fails part-way through (the disk fills up, say).
 
 All of the data checks run **before** the file is opened, so a bad entry
 never leaves a truncated file behind and never partially appends to an
-existing one.
+existing one. A write that fails part-way through is the one case that
+does leave an incomplete file.
+
+One thing isn't an error but is worth knowing: whitespace at the end of a
+*header* is written, but ``read_fasta`` strips it, so ``'seq1 '`` comes
+back as ``'seq1'``.
 
 
 Encoding

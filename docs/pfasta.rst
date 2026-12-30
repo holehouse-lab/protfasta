@@ -211,7 +211,8 @@ has an invalid value (an unknown ``--invalid-sequence`` mode, a
 non-numeric length), **pfasta** prints a ``[FATAL ERROR]`` message
 describing the problem (for a bad record, the record follows on the next
 lines) and exits with status ``1``. No output file is written in that
-case.
+case, unless it's the write itself that failed part-way through (a full
+disk, say), which leaves an incomplete one.
 
 An unrecognised flag, or a missing input filename, is reported by the
 argument parser on stderr with a short usage summary, and **pfasta** exits
